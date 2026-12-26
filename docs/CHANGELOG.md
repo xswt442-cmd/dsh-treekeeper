@@ -3,6 +3,23 @@
 Release Notes 由对应版本段生成；最新版本在前。
 英文版见 [CHANGELOG.en.md](CHANGELOG.en.md)。
 
+## 0.6.0 - 2026-12-27
+
+### 变更
+
+- 最低支持 DSH 升至 `0.3.0-rc.1`，兼容矩阵覆盖 `0.3.0-rc.1` 与 `0.3.0-rc.5`。
+- 连接准入改用 `connection.admit`，并声明 `connection.authentication` 注入。
+- 驻留子代理操作由释放改为中断：默认关闭的 `allowInterrupt` 调用宿主 `interrupt` 停止当前 turn，保留驻留状态与容量槽。
+
+### 新增
+
+- 跨会话普查按顶层根显示 `capacityOf` 的占用、上限与剩余容量。
+- 子代理驻留使用 `subagentTiming.lastTurnEndedAt` 计算实际空闲时长，并按该时长排序与升级告警。
+
+### 维护
+
+- `dsh-mini-utility-dock` 依赖升至 `0.8.2`。
+
 ## 0.5.0 - 2026-10-19
 
 ### 变更

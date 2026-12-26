@@ -50,7 +50,12 @@ function bootRoute(services = {}) {
     ...(services.get ? { get: services.get } : {}),
     inject(names, mount) {
       if (names.includes('connection') && services.connection) {
-        mount({ connection: services.connection, on: services.connectionOn })
+        assert.deepEqual(Array.from(names), ['connection', 'connection.authentication'])
+        mount({
+          connection: services.connection,
+          'connection.authentication': services.authentication ?? {},
+          on: services.connectionOn
+        })
       }
     },
     effect(fn) { disposeCleanup = fn() }
@@ -151,13 +156,18 @@ test('host registers the guarded TreeKeeper API and releases it on disposal', as
   assert.equal(released, true)
 })
 
-test('RC1 Connection rejection is final for the TreeKeeper API', async () => {
+test('Connection admission rejection is final for the TreeKeeper API', async () => {
   let route
   apply({
     webServer: { port: 3080, register(value) { route = value; return () => {} } },
     inject(names, mount) {
       if (names.includes('connection')) {
-        mount({ connection: { requestRejection: () => 401 }, on() {} })
+        assert.deepEqual(Array.from(names), ['connection', 'connection.authentication'])
+        mount({
+          connection: { admit: () => ({ rejection: 401 }) },
+          'connection.authentication': {},
+          on() {}
+        })
       }
     },
     effect(fn) { fn() }
@@ -646,9 +656,9 @@ test('the snapshot names the host kind and stamps each unattributed row with its
 })
 
 test('a browser authorizer states its verdict once per case', async () => {
-  // requestRejection 抛错说明这个 Connection 无法作答，不属于允许：回答 503，
+  // admit 抛错说明这个 Connection 无法作答，不属于允许：回答 503，
   // 路由处理函数完全不会进入。
-  const thrown = bootRoute({ connection: { requestRejection: () => { throw new Error('disposed') } } })
+  const thrown = bootRoute({ connection: { admit: () => { throw new Error('disposed') } } })
   const thrownRes = await get(thrown.route, '?action=jobs')
   assert.equal(thrownRes.writes[0].status, 503)
   assert.deepEqual(thrownRes.writes[1].body, { ok: false, code: 'connection_unavailable', error: 'browser authentication unavailable' })
@@ -656,13 +666,15 @@ test('a browser authorizer states its verdict once per case', async () => {
   thrown.dispose()
 
   // 401 之外的拒绝码都读作 forbidden。
-  const forbidden = bootRoute({ connection: { requestRejection: () => 403 } })
+  const forbidden = bootRoute({ connection: { admit: () => ({ rejection: 403 }) } })
   const forbiddenRes = await get(forbidden.route, '?action=jobs')
   assert.equal(forbiddenRes.writes[0].status, 403)
   assert.equal(forbiddenRes.writes[1].body.code, 'forbidden')
   forbidden.dispose()
 
-  const allowed = bootRoute({ connection: { requestRejection: () => undefined } })
+  const allowed = bootRoute({
+    connection: { admit: () => ({ peer: { signal: new AbortController().signal } }) }
+  })
   const allowedRes = await get(allowed.route, '?action=jobs')
   assert.equal(allowedRes.writes[0].status, 200)
   assert.equal(allowedRes.writes[1].body.ok, true)
@@ -672,7 +684,7 @@ test('a browser authorizer states its verdict once per case', async () => {
 test('a reload gap answers 503 and does not fall back to the weaker guard fence', async () => {
   let disposeFn = null
   const { route } = bootRoute({
-    connection: { requestRejection: () => undefined },
+    connection: { admit: () => ({ peer: { signal: new AbortController().signal } }) },
     connectionOn: (event, fn) => { if (event === 'dispose') disposeFn = fn }
   })
   assert.equal(typeof disposeFn, 'function', 'the authorizer must subscribe to disposal')

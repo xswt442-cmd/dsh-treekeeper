@@ -1,3 +1,4 @@
+// 跨会话普查、容量与中断路由的集成测试。
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -41,28 +42,36 @@ const get = (route, query) => {
 }
 
 /**
- * 挂载一份宿主。`agents` 给出谱系，`subagents` 记录 drainChildren 的每一次调用；
+ * 挂载一份宿主。`agents` 给出谱系，`subagents` 记录 interrupt 的每一次调用；
  * `sample` 永远返回空树，因此任何终止路径都拿不到可终止的目标。
  * `noAgents` 挂载一个没有 agents 服务的宿主，用来断言能力缺失时如实说出来。
  */
-function bootHost({ home, agents = [], noAgents = false, noSessionQuery = false, terminals = null, subagents = null, deps = {} } = {}) {
+function bootHost({ home, agents = [], noAgents = false, noSessionQuery = false, terminals = null, subagents = null, timings = null, deps = {} } = {}) {
   let route = null
   let disposeCleanup = null
   const live = new Map(agents.map((agent) => [agent.id, agent]))
-  const drained = []
+  const interrupted = []
+  const capacityCalls = []
   const observed = []
   const agentService = noAgents ? undefined : {
     list: () => agents,
     get: (id) => live.get(id)
   }
   const subagentService = subagents || {
-    async drainChildren(parent, childIds) { drained.push({ parent: parent.id, childIds }) }
+    interrupt(childId, authority) { interrupted.push({ childId, authority }) },
+    capacityOf(caller) {
+      capacityCalls.push(caller.id)
+      if (caller.id === 'root-1') return { running: 2, limit: 8 }
+      if (caller.id === 'root-2') return { running: 1, limit: 4 }
+      return { running: 0, limit: 8 }
+    }
   }
   // 一次投影观察的租约：读完必须释放，否则子会话的观察会留在宿主的准备缓存里。
   // 投影按子会话 id 给出固定形状，因此断言不依赖请求顺序。
   const leases = []
-  const TIMINGS = {
-    'child-idle': { settledMs: 7_200_000, lastTurnCompleted: true },
+  const baseNow = Date.now()
+  const TIMINGS = timings || {
+    'child-idle': { settledMs: 7_200_000, lastTurnCompleted: true, lastTurnEndedAt: baseNow - 7_200_000 },
     'child-running': { settledMs: 1000, active: { since: 1000, through: 1000 } }
   }
   const sessionQuery = noSessionQuery ? undefined : {
@@ -102,7 +111,7 @@ function bootHost({ home, agents = [], noAgents = false, noSessionQuery = false,
     },
     effect(fn) { disposeCleanup = fn() }
   }, { sample: async () => ({ procs: [], degraded: null }), ...deps })
-  return { route, drained, observed, leases, dispose: () => disposeCleanup() }
+  return { route, interrupted, capacityCalls, observed, leases, dispose: () => disposeCleanup() }
 }
 
 function agent(id, { parent = null, origin = null, status = 'idle' } = {}) {
@@ -129,7 +138,7 @@ function useDshHome(home) {
 }
 
 test('the census covers every session, not only the selected one', async (t) => {
-  const { route, dispose } = bootHost({ agents: [ROOT, CHILD, OTHER_ROOT, OTHER_CHILD] })
+  const { route, capacityCalls, dispose } = bootHost({ agents: [ROOT, CHILD, OTHER_ROOT, OTHER_CHILD] })
   t.after(() => dispose())
 
   const res = await get(route, '?action=census')
@@ -138,9 +147,16 @@ test('the census covers every session, not only the selected one', async (t) => 
   assert.equal(body.availability, 'available')
   // 驻留的子代理可能在任何一个会话里，因此普查不带根。
   assert.deepEqual(body.parents.map((parent) => parent.parentId).sort(), ['root-1', 'root-2'])
-  assert.deepEqual(body.parents.find((parent) => parent.parentId === 'root-1').children.map((child) => child.id), ['child-a'])
-  // 释放默认关。
-  assert.equal(body.releaseEnabled, false)
+  const rootParent = body.parents.find((parent) => parent.parentId === 'root-1')
+  assert.equal(rootParent.rootId, 'root-1')
+  assert.deepEqual(rootParent.children.map((child) => child.id), ['child-a'])
+  assert.deepEqual(body.capacities, [
+    { rootId: 'root-1', running: 2, limit: 8, remaining: 6 },
+    { rootId: 'root-2', running: 1, limit: 4, remaining: 3 }
+  ])
+  assert.deepEqual(capacityCalls, ['root-1', 'root-2'])
+  // 中断默认关。
+  assert.equal(body.interruptEnabled, false)
 })
 
 test('the census says so when this build does not expose the agents lineage', async (t) => {
@@ -150,86 +166,92 @@ test('the census says so when this build does not expose the agents lineage', as
   const res = await get(route, '?action=census')
   assert.equal(res.writes[1].body.availability, 'unavailable')
   assert.deepEqual(res.writes[1].body.parents, [])
+  assert.deepEqual(res.writes[1].body.capacities, [])
 })
 
-test('release is refused outright while its own switch is off', async (t) => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'treekeeper-release-'))
+test('interrupt is refused outright while its own switch is off', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'treekeeper-interrupt-'))
   t.after(() => fs.rmSync(home, { recursive: true, force: true }))
   const restoreHome = useDshHome(home)
   t.after(restoreHome)
 
-  const { route, drained, dispose } = bootHost({ home, agents: [ROOT, CHILD] })
+  const { route, interrupted, dispose } = bootHost({ home, agents: [ROOT, CHILD] })
   t.after(() => dispose())
 
   const res = responseCapture()
-  await route.handler(postWith({ childId: 'child-a' }, '/dsh-treekeeper/api?action=release'), res)
+  await route.handler(postWith({ childId: 'child-a' }, '/dsh-treekeeper/api?action=interrupt'), res)
   assert.equal(res.writes[0].status, 409)
   assert.deepEqual(res.writes[1].body, {
     ok: false,
     code: 'disabled',
-    error: 'resident subagent release is disabled'
+    error: 'resident subagent interrupt is disabled'
   })
-  assert.deepEqual(drained, [], 'a disabled release must not reach the host primitive')
+  assert.deepEqual(interrupted, [], 'a disabled interrupt must not reach the host primitive')
 
-  // 终止开关不蕴含释放开关：打开 allowKill 之后释放仍然拒绝。
+  // 终止开关不蕴含中断开关：打开 allowKill 之后中断仍然拒绝。
   await route.handler(postWith({ allowKill: true }, '/dsh-treekeeper/api?action=config'), responseCapture())
   const stillOff = responseCapture()
-  await route.handler(postWith({ childId: 'child-a' }, '/dsh-treekeeper/api?action=release'), stillOff)
+  await route.handler(postWith({ childId: 'child-a' }, '/dsh-treekeeper/api?action=interrupt'), stillOff)
   assert.equal(stillOff.writes[1].body.code, 'disabled')
-  assert.deepEqual(drained, [])
+  assert.deepEqual(interrupted, [])
 })
 
-test('release requires POST like every other mutating action', async (t) => {
+test('interrupt requires POST like every other mutating action', async (t) => {
   const { route, dispose } = bootHost({ agents: [ROOT, CHILD] })
   t.after(() => dispose())
 
-  const res = await get(route, '?action=release&childId=child-a')
+  const res = await get(route, '?action=interrupt&childId=child-a')
   assert.equal(res.writes[0].status, 405)
   assert.equal(res.writes[1].body.code, 'method')
 })
 
-test('an enabled release hands the lineage-derived parent and the child to drainChildren', async (t) => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'treekeeper-release-'))
+test('an enabled interrupt hands the lineage-derived parent and child to subagents.interrupt', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'treekeeper-interrupt-'))
   t.after(() => fs.rmSync(home, { recursive: true, force: true }))
   const restoreHome = useDshHome(home)
   t.after(restoreHome)
 
-  const { route, drained, dispose } = bootHost({ home, agents: [ROOT, CHILD, OTHER_ROOT, OTHER_CHILD] })
+  const { route, interrupted, dispose } = bootHost({ home, agents: [ROOT, CHILD, OTHER_ROOT, OTHER_CHILD] })
   t.after(() => dispose())
 
   const enabled = responseCapture()
-  await route.handler(postWith({ allowRelease: true }, '/dsh-treekeeper/api?action=config'), enabled)
-  assert.equal(enabled.writes[1].body.config.allowRelease, true)
+  await route.handler(postWith({ allowInterrupt: true }, '/dsh-treekeeper/api?action=config'), enabled)
+  assert.equal(enabled.writes[1].body.config.allowInterrupt, true)
 
   const res = responseCapture()
-  await route.handler(postWith({ childId: 'child-a' }, '/dsh-treekeeper/api?action=release'), res)
+  await route.handler(postWith({ childId: 'child-a' }, '/dsh-treekeeper/api?action=interrupt'), res)
   assert.equal(res.writes[0].status, 200)
-  assert.deepEqual(res.writes[1].body, { ok: true, code: 'released' })
-  // 只有被点名的那一个子代被释放，同一个父的兄弟与别的会话都不受影响。
-  assert.deepEqual(drained, [{ parent: 'root-1', childIds: ['child-a'] }])
+  assert.deepEqual(res.writes[1].body, { ok: true, code: 'interrupted' })
+  // 只有被点名的那一个子代理被中断，授权者是谱系反查出的精确存活父对象。
+  assert.equal(interrupted.length, 1)
+  assert.equal(interrupted[0].childId, 'child-a')
+  assert.deepEqual(interrupted[0].authority, { kind: 'ancestor', agent: ROOT })
+  assert.equal(interrupted[0].authority.agent, ROOT)
 
   const rows = await import('../lib/store.js').then(({ HistoryStore }) => new HistoryStore(home).last(10))
-  const record = rows.find((row) => row.kind === 'release')
-  assert.equal(record.code, 'released')
+  const record = rows.find((row) => row.kind === 'interrupt')
+  assert.equal(record.code, 'interrupted')
   assert.equal(record.childId, 'child-a')
   assert.equal(record.parentId, 'root-1')
 })
 
-test('a release cannot name a parent the lineage does not give it', async (t) => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'treekeeper-release-'))
+test('an interrupt cannot name a parent the lineage does not give it', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'treekeeper-interrupt-'))
   t.after(() => fs.rmSync(home, { recursive: true, force: true }))
   const restoreHome = useDshHome(home)
   t.after(restoreHome)
 
-  const { route, drained, dispose } = bootHost({ home, agents: [ROOT, CHILD, OTHER_ROOT, OTHER_CHILD] })
+  const { route, interrupted, dispose } = bootHost({ home, agents: [ROOT, CHILD, OTHER_ROOT, OTHER_CHILD] })
   t.after(() => dispose())
-  await route.handler(postWith({ allowRelease: true }, '/dsh-treekeeper/api?action=config'), responseCapture())
+  await route.handler(postWith({ allowInterrupt: true }, '/dsh-treekeeper/api?action=config'), responseCapture())
 
   // 请求体里的 parentId 不参与判定：child-a 的父只能是 root-1，因此这条请求
-  // 释放的仍然是 root-1 的 child-a，而不是「root-2 下的」什么。
+  // 中断的仍然是 root-1 的 child-a，而不是「root-2 下的」什么。
   const res = responseCapture()
-  await route.handler(postWith({ childId: 'child-a', parentId: 'root-2' }, '/dsh-treekeeper/api?action=release'), res)
-  assert.deepEqual(drained, [{ parent: 'root-1', childIds: ['child-a'] }])
+  await route.handler(postWith({ childId: 'child-a', parentId: 'root-2' }, '/dsh-treekeeper/api?action=interrupt'), res)
+  assert.equal(interrupted.length, 1)
+  assert.equal(interrupted[0].childId, 'child-a')
+  assert.equal(interrupted[0].authority.agent, ROOT)
 
   // 不存在的子代、顶层会话、缺字段各自给出可读的拒绝，且都不触达原语。
   const cases = [
@@ -238,22 +260,22 @@ test('a release cannot name a parent the lineage does not give it', async (t) =>
     [{ childId: '' }, 400, 'bad_child_id'],
     [{}, 400, 'bad_child_id']
   ]
-  const before = drained.length
+  const before = interrupted.length
   for (const [body, status, code] of cases) {
     const refused = responseCapture()
-    await route.handler(postWith(body, '/dsh-treekeeper/api?action=release'), refused)
+    await route.handler(postWith(body, '/dsh-treekeeper/api?action=interrupt'), refused)
     assert.equal(refused.writes[0].status, status, JSON.stringify(body))
     assert.equal(refused.writes[1].body.code, code, JSON.stringify(body))
   }
-  assert.equal(drained.length, before, 'every refusal stops before the host primitive')
+  assert.equal(interrupted.length, before, 'every refusal stops before the host primitive')
 })
 
-test('a malformed release body is a 400 before any guard reads a field', async (t) => {
+test('a malformed interrupt body is a 400 before any guard reads a field', async (t) => {
   const { route, dispose } = bootHost({ agents: [ROOT, CHILD] })
   t.after(() => dispose())
 
   const res = responseCapture()
-  await route.handler(postRaw('{"childId":', '/dsh-treekeeper/api?action=release'), res)
+  await route.handler(postRaw('{"childId":', '/dsh-treekeeper/api?action=interrupt'), res)
   assert.equal(res.writes[0].status, 400)
   assert.equal(res.writes[1].body.code, 'bad_json')
 })
@@ -261,7 +283,7 @@ test('a malformed release body is a 400 before any guard reads a field', async (
 // 驻留级判定
 
 test('residency levels come from the timing projection, and the lease is released', async (t) => {
-  const { route, observed, leases, dispose } = bootHost({ agents: [ROOT, IDLE_CHILD, RUNNING_CHILD] })
+  const { route, capacityCalls, observed, leases, dispose } = bootHost({ agents: [ROOT, IDLE_CHILD, RUNNING_CHILD] })
   t.after(() => dispose())
 
   const res = await get(route, '?action=census')
@@ -273,12 +295,17 @@ test('residency levels come from the timing projection, and the lease is release
   assert.equal(idle.residency, 'idle-resident')
   assert.equal(idle.confidence, 'exact')
   assert.equal(idle.busyMs, 7_200_000)
+  assert.ok(idle.idleMs >= 7_200_000)
+  assert.ok(Number.isFinite(idle.lastTurnEndedAt))
   // 第二行：投影里有开放的 turn。
   const running = rows.find((row) => row.id === 'child-running')
   assert.equal(running.residency, 'running')
+  assert.equal(running.idleMs, null)
 
-  // 摘要只报驻留与空闲，不报容量上限。
+  // 摘要报驻留与空闲；容量按根由 capacityOf 单独报告。
   assert.deepEqual(res.writes[1].body.residency.summary.resident, 2)
+  assert.deepEqual(res.writes[1].body.capacities, [{ rootId: 'root-1', running: 2, limit: 8, remaining: 6 }])
+  assert.deepEqual(capacityCalls, ['root-1'])
   assert.ok(!JSON.stringify(res.writes[1].body).includes('maxActiveSubagents'))
 
   // 观察只对谱系里活着的子代发起，且每次读都释放租约。
@@ -297,8 +324,32 @@ test('without sessionQuery a residency row carries no verdict', async (t) => {
   assert.equal(row.residency, 'unknown')
   assert.equal(row.confidence, 'indicative')
   assert.equal(row.busyMs, null)
+  assert.equal(row.idleMs, null)
+  assert.equal(row.lastTurnEndedAt, null)
   assert.equal(res.writes[1].body.residency.summary.unknown, 1)
   assert.deepEqual(observed, [])
+})
+
+test('census orders children by actual idle time and reports capacity per root', async (t) => {
+  const now = Date.now()
+  const oldIdle = agent('child-old', { parent: 'root-1', origin: 'subagent' })
+  const freshIdle = agent('child-fresh', { parent: 'root-1', origin: 'subagent' })
+  const { route, capacityCalls, dispose } = bootHost({
+    agents: [ROOT, oldIdle, freshIdle],
+    timings: {
+      'child-old': { settledMs: 1000, lastTurnCompleted: true, lastTurnEndedAt: now - 7_200_000 },
+      'child-fresh': { settledMs: 1000, lastTurnCompleted: true, lastTurnEndedAt: now - 3_600_000 }
+    }
+  })
+  t.after(() => dispose())
+
+  const res = await get(route, '?action=census')
+  const body = res.writes[1].body
+  const rootParent = body.parents.find((parent) => parent.parentId === 'root-1')
+  assert.deepEqual(rootParent.children.map((child) => child.id), ['child-old', 'child-fresh'])
+  assert.ok(rootParent.children[0].idleMs > rootParent.children[1].idleMs)
+  assert.deepEqual(body.capacities, [{ rootId: 'root-1', running: 2, limit: 8, remaining: 6 }])
+  assert.deepEqual(capacityCalls, ['root-1'])
 })
 
 test('residency is promoted to a finding only past the user threshold', async (t) => {
@@ -310,14 +361,15 @@ test('residency is promoted to a finding only past the user threshold', async (t
   assert.equal(before.writes[1].body.residency.findings.length, 0)
   assert.equal(before.writes[1].body.residency.thresholdMs, 0)
 
-  // 打开到一个低于该行累计时长的阈值：这一行升级为发现。
+  // 打开到一个低于该行实际空闲时长的阈值：这一行升级为发现。
   await route.handler(postWith({ residencyThresholdMs: 3_600_000 }, '/dsh-treekeeper/api?action=config'), responseCapture())
   const after = await get(route, '?action=census')
   const findings = after.writes[1].body.residency.findings
   assert.equal(findings.length, 1)
   assert.equal(findings[0].rule, 'subagent.idle-resident')
   assert.equal(findings[0].confidence, 'exact')
-  assert.match(findings[0].detail, /resident and idle/)
+  assert.match(findings[0].detail, /resident and idle for/)
+  assert.ok(findings[0].evidence.idleMs > 3_600_000)
   assert.deepEqual(findings[0].pids, [], 'a residency finding never becomes a tree-kill target')
   assert.equal(after.writes[1].body.residency.thresholdMs, 3_600_000)
 
@@ -412,23 +464,24 @@ test('a host without terminal sessions reports no pty attribution', async (t) =>
   assert.ok(!JSON.stringify(body).includes('pty-pid'), 'the absent capability leaves no pty-pid in the payload')
 })
 
-test('release never widens the kill scope: no taskkill, and every kill guard still holds', async (t) => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'treekeeper-release-'))
+test('interrupt never widens the kill scope: no taskkill, and every kill guard still holds', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'treekeeper-interrupt-'))
   t.after(() => fs.rmSync(home, { recursive: true, force: true }))
   const restoreHome = useDshHome(home)
   t.after(restoreHome)
 
   const killed = []
-  const { route, drained, dispose } = bootHost({
+  const { route, interrupted, dispose } = bootHost({
     home,
     agents: [ROOT, CHILD],
     deps: { killTree: async (opts) => { killed.push(opts); return { ok: true, code: 'killed' } } }
   })
   t.after(() => dispose())
-  await route.handler(postWith({ allowRelease: true, allowKill: true }, '/dsh-treekeeper/api?action=config'), responseCapture())
+  await route.handler(postWith({ allowInterrupt: true, allowKill: true }, '/dsh-treekeeper/api?action=config'), responseCapture())
 
-  await route.handler(postWith({ childId: 'child-a' }, '/dsh-treekeeper/api?action=release'), responseCapture())
-  assert.deepEqual(killed, [], 'releasing a resident subagent must not terminate any process')
+  await route.handler(postWith({ childId: 'child-a' }, '/dsh-treekeeper/api?action=interrupt'), responseCapture())
+  assert.equal(interrupted.length, 1)
+  assert.deepEqual(killed, [], 'interrupting a resident subagent must not terminate any process')
 
   // 树杀的入口检查一个字也没放松：仍然要求新鲜的完整快照。
   const kill = responseCapture()

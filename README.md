@@ -6,7 +6,7 @@
 [![DSH](https://img.shields.io/static/v1?label=DSH&message=plugin&color=4D6BFE)](https://github.com/deepseek-ai/deepseek-harness)
 [![npm](https://img.shields.io/npm/v/dsh-treekeeper?label=npm&color=4d6bfe)](https://www.npmjs.com/package/dsh-treekeeper)
 [![release](https://img.shields.io/github/v/release/xswt442-cmd/dsh-treekeeper?label=release&color=16a3a3)](https://github.com/xswt442-cmd/dsh-treekeeper/releases)
-[![DSH](https://img.shields.io/static/v1?label=DSH&message=%3E%3D0.2.0-rc.1&color=4D6BFE)](https://github.com/deepseek-ai/deepseek-harness)
+[![DSH](https://img.shields.io/static/v1?label=DSH&message=%3E%3D0.3.0-rc.1&color=4D6BFE)](https://github.com/deepseek-ai/deepseek-harness)
 [![node](https://img.shields.io/static/v1?label=node&message=%3E%3D20&color=339933&logo=node.js&logoColor=white)](https://nodejs.org)
 [![downloads](https://img.shields.io/npm/d18m/dsh-treekeeper?label=downloads&logo=npm&color=cb3837)](https://www.npmjs.com/package/dsh-treekeeper)
 [![license](https://img.shields.io/badge/license-MIT-22c55e.svg)](./LICENSE)
@@ -19,9 +19,9 @@
 - 把每个进程归属到创建它的任务，并检测重复命令、孤儿进程与长时间运行的插件子进程。
 - 对照任务账本与根 session 的 subagent 子代理树，其他 session 的子代理树不读取。
 - 以终端会话报告的 PID 作为精确归因锚点，终端里跑着的进程归到 `pty` 根下并标为不可终止。
-- 跨会话普查：列出全部 session 的存活子代理，而不只是当前选中的那一棵。
-- 子代理驻留级：`running` / `idle-resident` / `idle-parked`，取自 turn 时长投影而非 store 归属。
-- 释放驻留子代理：归还它的容量槽。in-process 的 spawn / fork 子代理是同进程里的一个 Agent，没有可杀的 OS 进程，所以释放走宿主原语而不是 `taskkill`，这个模式默认关闭。
+- 跨会话普查：列出全部 session 的存活子代理，并按顶层根显示 `capacityOf` 的占用、上限与剩余容量。
+- 子代理驻留级：`running` / `idle-resident` / `idle-parked`，取自 turn 时长投影而非 store 归属；实际空闲时长来自 `lastTurnEndedAt`。
+- 中断驻留子代理：走宿主 `interrupt` 停止当前 turn，保留驻留状态与容量槽。这个模式默认关闭，与终止开关分开。
 - 受保护的整树终止（`taskkill /T /F`），条件列在安全与边界的终止护栏表中。
 - 从命令行中的 `node_modules` 路径识别进程所属插件，findings 与终止操作历史写入记录文件。
 - DSH 宿主子进程分区默认收起，数量显示在标题上。
@@ -78,8 +78,8 @@ Subagent 分区有三种状态：
 | --- | ---: | --- | --- |
 | `pollMs` | `0` | `0`（按请求采样）或 2000–600000 ms | 后台采样间隔 |
 | `allowKill` | `true` | 布尔值 | 受保护的进程树终止开关 |
-| `allowRelease` | `false` | 布尔值 | 驻留子代理释放开关，与 `allowKill` 分开 |
-| `residencyThresholdMs` | `0` | `0`（关闭）或 60000–86400000 ms | 子代理累计 turn 时长越过该值才升级为发现 |
+| `allowInterrupt` | `false` | 布尔值 | 驻留子代理中断开关，与 `allowKill` 分开 |
+| `residencyThresholdMs` | `0` | `0`（关闭）或 60000–86400000 ms | 子代理实际空闲时长越过该值才升级为发现 |
 | `extraWhitelistPids` | `[]` | PID 数组 | 额外受保护的 PID |
 
 ## 子代理驻留
@@ -93,35 +93,36 @@ Subagent 分区有三种状态：
 | `idle-parked` | 子会话已不在 store 中，容量槽已经归还 |
 | 无判定 | 宿主没有提供 `sessionQuery`，或投影无法读取 |
 
-驻留本身是设计：空闲的子代理可以被继续对话，因此默认不把它报成发现。只有累计 turn 时长越过 `residencyThresholdMs` 才升级；该阈值默认关闭，值按毫秒配置。
+驻留本身是设计：空闲的子代理可以被继续对话，因此默认不把它报成发现。只有实际空闲时长越过 `residencyThresholdMs` 才升级；该阈值默认关闭，值按毫秒配置。
 
-阈值建立在投影能回答的量上：`subagentTiming` 的 `settledMs` 是已完成 turn 的累计时长，当前 turn 的时长由 `now - active.since` 得出。投影没有记录「最后一个 turn 何时结束」，因此空闲了多久算不出来，判定不建立在空闲时长上。
+空闲时长来自 `subagentTiming.lastTurnEndedAt`，按 `now - lastTurnEndedAt` 计算；当前 turn 未结束或投影没有该字段时不给空闲时长，也不推测。普查与面板按实际空闲时长从长到短排序，缺少空闲时长的行排在后面。
 
-面板只报「驻留 N / 空闲 M」，不报容量上限：`ctx.subagents.maxActiveSubagents` 是 Volatile 且 private 的配置，无法读取。
+容量按顶层根调用 `ctx.subagents.capacityOf(root)` 获取，面板在每个根下显示占用、上限与剩余容量。不同根的容量池独立，不能相加。
 
 只有 agents 谱系里活着的子代才读投影；`listDescendants` 的诊断行没有子会话可读，被跳过。
 
-## 驻留子代理释放
+## 驻留子代理中断
 
-释放与树杀是两种不同的处置：
+中断与树杀是两种不同的处置：
 
-- **释放**归还一个驻留子代理占着的容量槽（默认容量 8，按顶层会话一个池），走宿主公开原语 `drainChildren`。释放之后这个子代理不能再被 `send_message` 继续。
-- **停止当前 turn** 只停当前这一轮，不释放驻留。子代理仍然占着容量槽，仍然可以被继续对话，本插件不执行这个动作。
+- **中断**停止一个驻留子代理当前这一轮，保留它的驻留状态、容量槽和后续继续对话能力。走宿主公开原语 `interrupt(childId, { kind: 'ancestor', agent: parent })`，默认关闭。
+- **树杀**结束操作系统进程树。in-process 的 spawn / fork 子代理是同进程里的一个 Agent，没有可杀的 OS 进程，因此中断不会附带 `taskkill`。
 
-驻留子代理可能根本没有对应的 OS 进程——in-process 的 `spawn` / `fork` 子代理就是宿主进程里的一个 Agent。因此释放**不会**附带任何 `taskkill`：树杀会连带结束它自己的后代树，而那与释放无关。
+驻留子代理可能根本没有对应的 OS 进程。中断不会附带任何 `taskkill`：树杀会连带结束它自己的后代树，而那与中断无关。
 
-释放护栏：
+中断护栏：
 
 | 护栏 | 规则 |
 | --- | --- |
-| 开关 | `allowRelease` 默认关闭，与 `allowKill` 分开；打开终止开关不打开释放开关 |
+| 开关 | `allowInterrupt` 默认关闭，与 `allowKill` 分开；打开终止开关不打开中断开关 |
 | 确认 | 第一次点击进入待确认（6 秒），第二次点击弹出确认框 |
 | 父 | 父必须是注册表里精确存活的 Agent |
 | 直接子代 | 目标必须是该父的直接子代，用 agents 谱系核 |
 | 父会话来源 | 父会话由服务端谱系反查，请求体里的 `parentId` 不参与判定 |
+| 目标复核 | 调用宿主原语前重新读取谱系，目标必须仍是该父的直接子代 |
 | 读面 | 只读 `session.header` 的 `parentSession` / `origin` 与 `Agent.status`，不读会话内容，不读日志 |
 
-插件不报容量上限数字：`ctx.subagents.maxActiveSubagents` 是 Volatile 配置且为 private，无法读取。
+容量按顶层根显示；不同根的容量池独立。
 
 ## 安全与边界
 
@@ -130,8 +131,8 @@ Subagent 分区有三种状态：
 | 平台 | 仅支持 Windows |
 | 非 Windows | 报告 `unsupported_platform` |
 | 采样降级 | CIM 不可用时降级为只读采样，归属与终止禁用 |
-| 浏览器凭据 | DSH 0.1.0-rc.7+ 复用 Connection 的签名 cookie |
-| 准入：宿主有 Connection | 由 Connection 的 Host/Origin 校验与签名 cookie 决定 |
+| 浏览器凭据 | DSH 0.3+ 复用 Connection 的签名 cookie 与准入结果 |
+| 准入：宿主有 Connection | 由 Connection 的 `admit`、Host/Origin 校验与签名 cookie 决定 |
 | 准入：宿主无 Connection | 由本插件守卫按 TCP 对端地址、Fetch Metadata、Origin 与 loopback Host 判定 |
 | 写操作 | 仅接受 POST |
 | 遍历取消 | 页面关闭、刷新被替代或 HTTP 断开时，进行中的 subagent 子代理树遍历与跨会话普查收到取消信号 |

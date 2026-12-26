@@ -6,7 +6,7 @@
 [![DSH](https://img.shields.io/static/v1?label=DSH&message=plugin&color=4D6BFE)](https://github.com/deepseek-ai/deepseek-harness)
 [![npm](https://img.shields.io/npm/v/dsh-treekeeper?label=npm&color=4d6bfe)](https://www.npmjs.com/package/dsh-treekeeper)
 [![release](https://img.shields.io/github/v/release/xswt442-cmd/dsh-treekeeper?label=release&color=16a3a3)](https://github.com/xswt442-cmd/dsh-treekeeper/releases)
-[![DSH](https://img.shields.io/static/v1?label=DSH&message=%3E%3D0.2.0-rc.1&color=4D6BFE)](https://github.com/deepseek-ai/deepseek-harness)
+[![DSH](https://img.shields.io/static/v1?label=DSH&message=%3E%3D0.3.0-rc.1&color=4D6BFE)](https://github.com/deepseek-ai/deepseek-harness)
 [![node](https://img.shields.io/static/v1?label=node&message=%3E%3D20&color=339933&logo=node.js&logoColor=white)](https://nodejs.org)
 [![downloads](https://img.shields.io/npm/d18m/dsh-treekeeper?label=downloads&logo=npm&color=cb3837)](https://www.npmjs.com/package/dsh-treekeeper)
 [![license](https://img.shields.io/badge/license-MIT-22c55e.svg)](./LICENSE)
@@ -19,9 +19,9 @@ A Windows-focused DSH process-tree reconciliation and governance plugin. It puts
 - Attribute each process to the job that created it, and detect duplicate command lines, orphaned processes and long-running plugin children.
 - Reconcile the job ledger with the root session's subagent descendant tree; the descendant tree of any other session is never read.
 - A terminal session's reported pid is used as an exact attribution anchor, so processes started inside a terminal land under a `pty` root and are marked non-terminable.
-- A cross-session census listing the live subagents of every session, not only the currently selected tree.
-- A subagent residency level — `running` / `idle-resident` / `idle-parked` — taken from the turn timing projection rather than from store membership.
-- Release a resident subagent and return its capacity slot. An in-process `spawn` / `fork` subagent is one Agent inside the same process with no killable OS process behind it, so release goes through a host primitive rather than `taskkill`. Off by default.
+- A cross-session census listing the live subagents of every session and reporting `capacityOf` per top-level root: occupied, limit, and remaining capacity.
+- A subagent residency level — `running` / `idle-resident` / `idle-parked` — taken from the turn timing projection rather than from store membership; actual idle duration comes from `lastTurnEndedAt`.
+- Interrupt a resident subagent through the host `interrupt` primitive to stop its current turn while keeping its residency and capacity slot. Off by default and separate from the termination switch.
 - Guarded tree termination (`taskkill /T /F`); the conditions are listed in the termination-guard table under "Safety and limits".
 - Identify the plugin a process belongs to from the `node_modules` path in its command line, and keep finding and termination history.
 - The DSH host descendants section is collapsed by default, with its count on the heading.
@@ -78,8 +78,8 @@ Configuration is process-local and resets on restart.
 | --- | ---: | --- | --- |
 | `pollMs` | `0` | `0` (sample on request) or 2000–600000 ms | Background sampling interval |
 | `allowKill` | `true` | Boolean | Enables guarded process-tree termination |
-| `allowRelease` | `false` | Boolean | Enables resident-subagent release, separate from `allowKill` |
-| `residencyThresholdMs` | `0` | `0` (off) or 60000–86400000 ms | Accumulated subagent turn time past which a row is promoted to a finding |
+| `allowInterrupt` | `false` | Boolean | Enables resident-subagent interrupt, separate from `allowKill` |
+| `residencyThresholdMs` | `0` | `0` (off) or 60000–86400000 ms | Actual subagent idle duration past which a row is promoted to a finding |
 | `extraWhitelistPids` | `[]` | Array of PIDs | Additional protected PIDs |
 
 ## Subagent residency
@@ -93,35 +93,36 @@ The residency level on the panel is an observable fact, not an alert:
 | `idle-parked` | The child session is no longer in the store, so its capacity slot has been returned |
 | no verdict | The host exposes no `sessionQuery`, or the projection cannot be read |
 
-Residency is by design: an idle subagent can still be continued, so it is not reported as a finding by default. Only accumulated turn time past `residencyThresholdMs` is promoted, and that threshold is off by default; the configuration states the value in milliseconds.
+Residency is by design: an idle subagent can still be continued, so it is not reported as a finding by default. Only actual idle duration past `residencyThresholdMs` is promoted, and that threshold is off by default; the configuration states the value in milliseconds.
 
-The threshold rests on what the projection can answer: `subagentTiming`'s `settledMs` is the accumulated duration of completed turns, and the current turn's duration comes from `now - active.since`. The projection does not record when the last turn ended, so how long a subagent has been idle cannot be derived, and the verdict does not rest on idle duration.
+Idle duration comes from `subagentTiming.lastTurnEndedAt`, computed as `now - lastTurnEndedAt`; when a turn is open or the projection has no such field, no idle duration is given and none is guessed. The census and panel sort by actual idle duration from longest to shortest, with rows lacking an idle duration last.
 
-The panel reports "resident N / idle M" and no capacity figure: `ctx.subagents.maxActiveSubagents` is a Volatile, private setting and cannot be read.
+Capacity is read per top-level root through `ctx.subagents.capacityOf(root)`, and the panel shows occupied, limit, and remaining capacity under each root. Capacity pools are independent per root and must not be summed.
 
 Only children live in the agents lineage get a projection read; the diagnostic rows of `listDescendants` have no child session to read and are skipped.
 
-## Releasing a resident subagent
+## Interrupting a resident subagent
 
-Release and tree termination are two different operations:
+Interrupt and tree termination are two different operations:
 
-- **Release** returns the capacity slot a resident subagent holds (8 by default, one pool per top-level session). It goes through the host's public `drainChildren` primitive. The subagent can no longer be continued with `send_message` afterwards.
-- **Stopping the current turn** ends only that turn and keeps the residency: the subagent still holds its capacity slot and can still be continued. This plugin does not perform it.
+- **Interrupt** stops the current turn of a resident subagent while keeping its residency, capacity slot, and ability to be continued. It goes through the host's public `interrupt(childId, { kind: 'ancestor', agent: parent })` primitive and is off by default.
+- **Tree termination** ends an OS process tree. An in-process `spawn` / `fork` subagent is one Agent inside the same process with no killable OS process behind it, so interrupt never carries `taskkill`.
 
-A resident subagent may have no OS process behind it at all — an in-process `spawn` / `fork` subagent is one Agent inside the host process. Release therefore never carries a `taskkill` along: a tree kill takes the target's own descendant tree with it, which has nothing to do with releasing.
+A resident subagent may have no OS process behind it at all. Interrupt never carries a `taskkill` along: a tree kill takes the target's own descendant tree with it, which has nothing to do with interrupting.
 
-Release guards:
+Interrupt guards:
 
 | Guard | Rule |
 | --- | --- |
-| Switch | `allowRelease` is off by default and separate from `allowKill`; enabling termination does not enable release |
+| Switch | `allowInterrupt` is off by default and separate from `allowKill`; enabling termination does not enable interrupt |
 | Confirmation | The first click arms for 6 seconds, the second click opens the confirmation dialog |
 | Parent | The parent must be the exact live Agent in the registry |
 | Direct child | The target must be a direct child of that parent, checked against the agents lineage |
 | Parent source | The parent is resolved from the server-side lineage; a `parentId` in the request body takes no part in the decision |
+| Target recheck | The lineage is read again before the host primitive; the target must still be a direct child of that parent |
 | Read surface | Only `session.header`'s `parentSession` / `origin` and `Agent.status` are read; no session content and no log |
 
-The plugin reports no capacity figure: `ctx.subagents.maxActiveSubagents` is a Volatile, private setting and cannot be read.
+Capacity is shown per top-level root; pools are independent per root.
 
 ## Safety and limits
 
@@ -130,8 +131,8 @@ The plugin reports no capacity figure: `ctx.subagents.maxActiveSubagents` is a V
 | Platform | Windows only |
 | Non-Windows | Reports `unsupported_platform` |
 | Sampling degradation | If CIM is unavailable, sampling degrades to read-only and attribution and termination are disabled |
-| Browser credential | On DSH 0.1.0-rc.7+, the browser API reuses the Connection signed cookie |
-| Admission when the host has a Connection | Decided by the Connection's Host/Origin fence plus the signed cookie |
+| Browser credential | On DSH 0.3+, the browser API reuses the Connection signed cookie and admission result |
+| Admission when the host has a Connection | Decided by the Connection's `admit`, Host/Origin fence, and signed cookie |
 | Admission when the host has no Connection | Decided by this plugin's guard: TCP peer address, Fetch Metadata, Origin, and loopback Host |
 | Mutating actions | POST-only |
 | Traversal cancellation | Closing the panel, superseding a refresh, or disconnecting the HTTP request cancels an in-flight subagent descendant traversal and the cross-session census |

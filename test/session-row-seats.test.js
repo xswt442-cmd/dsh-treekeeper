@@ -94,6 +94,7 @@ function snapshot() {
     degraded: false,
     subagentRoot: 'session-a',
     subagentAvailability: 'available',
+    subagentCapacity: { running: 2, limit: 8, remaining: 6 },
     // 宿主唯一归到具体会话的行：被聚焦的根自己的后代记录。
     subagents: [
       { kind: 'subagent', id: 'child-1', depth: 1, mode: 'continuable', label: 'worker', activity: 'running', hasChildren: false },
@@ -125,21 +126,22 @@ function census() {
   return {
     ok: true,
     availability: 'available',
-    releaseEnabled: false,
+    interruptEnabled: false,
+    capacities: [{ rootId: 'session-a', running: 2, limit: 8, remaining: 6 }],
     parents: [
-      { parentId: 'session-a', children: [{ id: 'child-1', status: 'idle', depth: 1 }] },
-      { parentId: 'session-b', children: [{ id: 'child-9', status: 'idle', depth: 1 }] }
+      { parentId: 'session-a', rootId: 'session-a', children: [{ id: 'child-1', status: 'idle', depth: 1, idleMs: 7_200_000 }] },
+      { parentId: 'session-b', rootId: 'session-b', children: [{ id: 'child-9', status: 'idle', depth: 1, idleMs: null }] }
     ],
     residency: {
-      // 驻留 N / 空闲 M；没有容量上限——那个配置读不到。
+      // 驻留 N / 空闲 M；容量按根单独报告。
       summary: { resident: 2, running: 0, idle: 1, unknown: 1 },
       thresholdMs: 0,
       findings: [],
       rows: [
         // 一个早已空闲却仍驻留的子代理：DSH 的 activity 会把它显示成 running。
-        { id: 'child-1', parentId: 'session-a', residency: 'idle-resident', confidence: 'exact', busyMs: 7_200_000, settledMs: 7_200_000, lastTurnCompleted: true },
+        { id: 'child-1', parentId: 'session-a', residency: 'idle-resident', confidence: 'exact', busyMs: 7_200_000, idleMs: 7_200_000, lastTurnEndedAt: 1_000_000, settledMs: 7_200_000, lastTurnCompleted: true },
         // 缺 sessionQuery 的一行不带判定。
-        { id: 'child-9', parentId: 'session-b', residency: 'unknown', confidence: 'indicative', busyMs: null, settledMs: null, lastTurnCompleted: null }
+        { id: 'child-9', parentId: 'session-b', residency: 'unknown', confidence: 'indicative', busyMs: null, idleMs: null, lastTurnEndedAt: null, settledMs: null, lastTurnCompleted: null }
       ]
     }
   }
@@ -342,23 +344,25 @@ test('the census section reports residency levels instead of the store-membershi
   const rendered = censusSection[0]
   const text = textOf(rendered)
 
-  // 驻留 N / 空闲 M 来自宿主观测；容量上限读不到，因此不出现在这里。
+  // 驻留 N / 空闲 M 来自宿主观测；容量按顶层根单独显示。
   assert.match(text, /resident 2/)
   assert.match(text, /idle 1/)
-  assert.ok(!/8/.test(text), 'no capacity figure is claimed')
+  assert.match(text, /capacity 2\/8/)
+  assert.match(text, /remaining 6/)
 
   // 驻留级来自投影：一个早已空闲却仍驻留的子代理显示为「驻留空闲」，而它在
   // catalog 里的 activity 是 running。
   assert.match(text, /resident, idle/)
+  assert.match(text, /idle 120 min/)
   assert.match(text, /no verdict/)
   // 措辞是驻留 / 空闲，不是泄漏。
   assert.ok(!/leak/i.test(text))
 
-  // 释放默认关闭：开关未选中，且没有释放按钮。
+  // 中断默认关闭：开关未选中，且没有中断按钮。
   const checkbox = allNodes(rendered, (node) => node.type === 'input' && node.props?.type === 'checkbox')
   assert.equal(checkbox.length, 1)
   assert.equal(checkbox[0].props.checked, false)
-  assert.equal(allNodes(rendered, (node) => String(node.props?.className || '').includes('tk-btn-release')).length, 0)
+  assert.equal(allNodes(rendered, (node) => String(node.props?.className || '').includes('tk-btn-interrupt')).length, 0)
 
   // 阈值输入按分钟给出，默认关闭。
   assert.match(text, /promotion threshold: off/)
@@ -366,7 +370,7 @@ test('the census section reports residency levels instead of the store-membershi
   assert.equal(minutes.length, 1)
 })
 
-test('enabling release from the panel posts its own switch and refreshes', async () => {
+test('enabling interrupt from the panel posts its own switch and refreshes', async () => {
   const { plugin, react, registered, fetches, posted } = boot({ runEffects: true })
   plugin._tkTest.focusSession('session-a')
   const panel = registered.find((entry) => entry.options.id === 'treekeeper-panel')
@@ -381,10 +385,10 @@ test('enabling release from the panel posts its own switch and refreshes', async
   await checkbox.props.onChange({ target: { checked: true } })
   assert.equal(posted.length, 1)
   assert.equal(posted[0].url, '/dsh-treekeeper/api?action=config')
-  assert.deepEqual(posted[0].body, { allowRelease: true })
+  assert.deepEqual(posted[0].body, { allowInterrupt: true })
   assert.equal(fetches.some((call) => call.url === '/dsh-treekeeper/api?action=census'), true, 'the census reloads')
 
-  // 释放的请求体只有 childId：父由宿主谱系反查。
+  // 中断的请求体只有 childId：父由宿主谱系反查。
   assert.ok(!posted.some((call) => JSON.stringify(call.body || {}).includes('parentId')))
 })
 

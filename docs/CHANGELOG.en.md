@@ -3,6 +3,23 @@
 Release notes are generated from the matching version section; newest first.
 For Chinese, see [CHANGELOG.md](CHANGELOG.md).
 
+## 0.6.0 - 2026-12-27
+
+### Changed
+
+- Minimum DSH support rises to `0.3.0-rc.1`, and the compatibility matrix covers `0.3.0-rc.1` and `0.3.0-rc.5`.
+- Connection admission uses `connection.admit` and declares the `connection.authentication` injection.
+- Resident-subagent release is replaced by interrupt: `allowInterrupt` defaults off and calls the host `interrupt` primitive to stop the current turn while keeping residency and the capacity slot.
+
+### Added
+
+- The cross-session census reports `capacityOf` per top-level root: occupied, limit, and remaining capacity.
+- Subagent residency computes actual idle duration from `subagentTiming.lastTurnEndedAt`, and uses it for sorting and promotion alerts.
+
+### Maintenance
+
+- The `dsh-mini-utility-dock` dependency is updated to `0.8.2`.
+
 ## 0.5.0 - 2026-10-19
 
 ### Changed

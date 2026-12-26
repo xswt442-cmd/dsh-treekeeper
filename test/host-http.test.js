@@ -28,6 +28,7 @@ function response() {
 }
 
 const marker = (name, edge) => `// <${edge}${name}>`
+const allowedAdmission = () => ({ peer: { signal: new AbortController().signal } })
 
 test('lib/shared.js carries exactly one host-HTTP block, below the guard', () => {
   for (const name of ['dsh-loopback-helpers', 'dsh-host-guard', 'dsh-host-http']) {
@@ -104,8 +105,8 @@ test('no way out of the block drops the no-store posture', () => {
     guard: () => true
   })
   const refusals = [
-    ['a throwing Connection', authorizer({ requestRejection: () => { throw new Error('disposed') } }, false)],
-    ['a 401 rejection', authorizer({ requestRejection: () => 401 }, false)],
+    ['a throwing Connection', authorizer({ admit: () => { throw new Error('disposed') } }, false)],
+    ['a 401 rejection', authorizer({ admit: () => ({ rejection: 401 }) }, false)],
     ['a reload gap', authorizer(null, true)]
   ]
   for (const [label, authorize] of refusals) {
@@ -144,24 +145,29 @@ test('the browser authorizer decision order is the security property', () => {
   assert.equal(authorize({}, response()), true)
   assert.deepEqual(calls, ['guard'])
 
-  // 2. 抛错的 Connection 不能放行：回答 503，不询问守卫，也不进入处理函数。
-  authorize.connection = { requestRejection: () => { throw new Error('disposed') } }
+  // 2. Connection 放行时直接通过，不询问回环守卫。
+  authorize.connection = { admit: allowedAdmission }
+  assert.equal(authorize({ method: 'GET', url: '/x', headers: {}, socket: { remoteAddress: '127.0.0.1' } }, response()), true)
+  assert.deepEqual(calls, ['guard'])
+
+  // 3. 抛错的 Connection 不能放行：回答 503，不询问守卫，也不进入处理函数。
+  authorize.connection = { admit: () => { throw new Error('disposed') } }
   const thrown = response()
   assert.equal(authorize({}, thrown), false)
   assert.equal(thrown.status, 503)
   assert.deepEqual(thrown.body, CONNECTION_UNAVAILABLE)
   assert.deepEqual(calls, ['guard'], 'a throwing Connection must not fall back to the guard')
 
-  // 3. 拒绝码就是最终结果：401 由浏览器处理，其他码都是本插件的拒绝。
+  // 4. 拒绝码就是最终结果：401 由浏览器处理，其他码都是本插件的拒绝。
   for (const [code, expected] of [[401, 'unauthorized'], [403, 'forbidden']]) {
-    authorize.connection = { requestRejection: () => code }
+    authorize.connection = { admit: () => ({ rejection: code }) }
     const res = response()
     assert.equal(authorize({}, res), false)
     assert.equal(res.status, code)
     assert.equal(res.body.code, expected)
   }
 
-  // 4. Connection 存在过之后的重载间隙：回答 503，绝不退回较弱的回环围栏——本地
+  // 5. Connection 存在过之后的重载间隙：回答 503，绝不退回较弱的回环围栏——本地
   //    套接字对端与已授权的浏览器不是一回事。
   authorize.connection = null
   authorize.seen = true
