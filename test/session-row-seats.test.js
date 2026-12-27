@@ -109,7 +109,7 @@ function snapshot() {
     reconcile: {
       summary: { jobs: 2, jobsMatched: 1, osOnly: 1, unattributed: 0 },
       rows: [
-        { source: 'job', id: 'job-1', label: 'npx mcp', ownerSession: 'session-a', status: 'running', pids: [7], indicative: true },
+        { source: 'job', id: 'job-1', label: 'npx mcp', ownerSession: 'session-a', status: 'running', attached: true, pids: [7], indicative: true },
         { source: 'job', id: 'job-2', label: 'unowned', ownerSession: null, status: 'running', pids: [9], indicative: true },
         { source: 'os-attributed', id: 'pid:7', label: 'node', ownerSession: null, status: 'running', pids: [7], indicative: false }
       ]
@@ -236,7 +236,9 @@ test('the fact cache keeps only host facts attributed to a specific session', ()
   // 缓存里。
   assert.deepEqual([...facts.keys()], ['session-a'])
   // 这张表位于包自己的 realm 里，因此比较它的一份副本。
-  assert.deepEqual({ ...facts.get('session-a') }, { descendants: 2, running: 1, diagnostics: 1, jobs: 1, findings: 1 })
+  assert.deepEqual({ ...facts.get('session-a') }, {
+    descendants: 2, running: 1, diagnostics: 1, jobs: 1, foreground: 1, background: 0, findings: 1
+  })
   assert.equal(plugin._tkTest.sessionFactIds().length, 0, 'building facts must not touch the store')
 
   // 聚焦会话之前，宿主回答没有根，也没有归到会话的账本行，因此什么都不缓存。
@@ -298,7 +300,7 @@ test('the hover seat shows the cached facts and focuses the panel on its row ses
   const filled = mountOccupant(hover, { sessionId: 'session-a' }, react)
   const line = allNodes(filled, (node) => node.props?.className === 'tk-row-hover-line')
   assert.equal(line.length, 1)
-  assert.equal(textOf(line[0]), 'Subagents 2 (1 running) · Job ledger 1 · Findings 1 · 1 read issues')
+  assert.equal(textOf(line[0]), 'Subagents 2 (1 running) · Job ledger 1 (foreground 1 · background 0) · Findings 1 · 1 read issues')
   const action = allNodes(filled, (node) => node.type === 'button')[0]
   assert.equal(textOf(action), 'View this session in TreeKeeper')
   action.props.onClick()

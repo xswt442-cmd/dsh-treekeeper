@@ -50,12 +50,16 @@ function bootRoute(services = {}) {
     ...(services.get ? { get: services.get } : {}),
     inject(names, mount) {
       if (names.includes('connection') && services.connection) {
-        assert.deepEqual(Array.from(names), ['connection', 'connection.authentication'])
+        assert.deepEqual(Array.from(names), ['connection', 'connection:authentication'])
         mount({
           connection: services.connection,
-          'connection.authentication': services.authentication ?? {},
+          'connection:authentication': services.authentication ?? {},
           on: services.connectionOn
         })
+      }
+      if (names.includes('jobs') && names.includes('agents') && services.jobs) {
+        assert.deepEqual(Array.from(names), ['jobs', 'agents'])
+        mount({ jobs: services.jobs, agents: services.agents, on() {} })
       }
     },
     effect(fn) { disposeCleanup = fn() }
@@ -162,10 +166,10 @@ test('Connection admission rejection is final for the TreeKeeper API', async () 
     webServer: { port: 3080, register(value) { route = value; return () => {} } },
     inject(names, mount) {
       if (names.includes('connection')) {
-        assert.deepEqual(Array.from(names), ['connection', 'connection.authentication'])
+        assert.deepEqual(Array.from(names), ['connection', 'connection:authentication'])
         mount({
           connection: { admit: () => ({ rejection: 401 }) },
-          'connection.authentication': {},
+          'connection:authentication': {},
           on() {}
         })
       }
@@ -679,6 +683,65 @@ test('a browser authorizer states its verdict once per case', async () => {
   assert.equal(allowedRes.writes[0].status, 200)
   assert.equal(allowedRes.writes[1].body.ok, true)
   allowed.dispose()
+})
+
+test('snapshot keeps attached foreground ownership and reveals its finding only after detach', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'treekeeper-routes-'))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  const restoreHome = useDshHome(home)
+  t.after(restoreHome)
+
+  const now = Date.now()
+  const command = 'node E:\\x\\node_modules\\some-mcp\\index.js worker'
+  const procs = [
+    { pid: process.pid, ppid: 0, name: 'node', cmdline: 'dsh host', createdMs: now - 60_000, wsBytes: 0 },
+    { pid: 4242, ppid: process.pid, name: 'node', cmdline: command, createdMs: now - 60 * 60 * 1000, wsBytes: 0 }
+  ]
+  let job = {
+    id: 'bash-fg', kind: 'bash', label: command, owner: 'session-a',
+    status: 'running', attached: true
+  }
+  let changed = null
+  const jobs = {
+    list(caller) { return caller === 'session-a' ? [job] : [] },
+    events: {
+      subscribe(filter, listener) {
+        assert.deepEqual(filter, { owners: 'all' })
+        changed = listener
+        return () => {}
+      }
+    }
+  }
+  const agents = { list: () => [{ id: 'session-a' }] }
+  const { route, dispose } = bootRoute({
+    jobs,
+    agents,
+    deps: { sample: async () => ({ procs, degraded: null }) }
+  })
+  t.after(dispose)
+
+  const attached = await get(route, '?action=snapshot&rootSessionId=session-a')
+  assert.equal(attached.writes[0].status, 200)
+  const attachedBody = attached.writes[1].body
+  assert.equal(attachedBody.reconcile.rows.find((row) => row.id === 'bash-fg').attached, true)
+  assert.equal(attachedBody.reconcile.summary.foreground, 1)
+  assert.equal(attachedBody.reconcile.summary.background, 0)
+  assert.deepEqual(attachedBody.findings, [], 'an attached foreground job is not a leak finding')
+  const history = await new HistoryStore(home).last(10)
+  assert.equal(history.some((row) => row.kind === 'findings'), false,
+    'foreground work is not written to the findings audit trail')
+
+  job = { ...job, attached: false }
+  changed({ type: 'detached', job })
+  const detached = await get(route, '?action=snapshot&rootSessionId=session-a')
+  const detachedBody = detached.writes[1].body
+  assert.equal(detachedBody.reconcile.rows.find((row) => row.id === 'bash-fg').attached, false)
+  assert.equal(detachedBody.reconcile.summary.foreground, 0)
+  assert.equal(detachedBody.reconcile.summary.background, 1)
+  const finding = detachedBody.findings.find((row) => row.rule === 'longlived.plugin-child')
+  assert.ok(finding, 'the same process is checked under normal rules after detach')
+  assert.equal(finding.ownership.job, 'bash-fg')
+  assert.equal(finding.ownership.session, 'session-a')
 })
 
 test('a reload gap answers 503 and does not fall back to the weaker guard fence', async () => {

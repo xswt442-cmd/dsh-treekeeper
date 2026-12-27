@@ -11,8 +11,16 @@ test('job adapter prefers the mounted DSH jobs service', () => {
 
   assert.deepEqual(rows, [{
     id: 'bash-1', kind: 'bash', label: 'node worker.js', ownerSession: null,
-    status: 'running', detail: null, startedAt: null, finishedAt: null
+    status: 'running', attached: false, detail: null, startedAt: null, finishedAt: null
   }])
+})
+
+test('job adapter preserves the foreground attached ownership marker', () => {
+  const rows = listJobs({
+    jobs: { list: () => [{ id: 'bash-1', kind: 'bash', label: 'node worker.js', status: 'running', attached: true }] }
+  })
+
+  assert.equal(rows[0].attached, true)
 })
 
 test('job adapter enumerates every live owner through the public ownership fence', () => {
@@ -85,16 +93,22 @@ test('job ledger reports whether owner-aware enumeration is available', () => {
   assert.equal(jobLedgerAvailability({ jobs: { list() {} }, agents: { list() { return [] } } }), 'live-sessions')
 })
 
-test('job ledger mirror refreshes from onJobsChanged and ignores stale rows after disposal', () => {
+test('job ledger mirror follows lifecycle events through detach, settlement and batch removal', () => {
   let changed = null
   let disposed = null
   let detached = false
-  let rows = [{ id: 'bash-1', kind: 'bash', label: 'first', status: 'running' }]
+  let filter = null
+  let listCalls = 0
+  let rows = [{ id: 'bash-1', kind: 'bash', label: 'first', status: 'running', attached: true }]
   const jobs = {
-    list() { return rows },
-    // 真实服务把这个订阅绑在任务服务自己的上下文上，调用方的围栏消失时没有人
-    // 解除它：helper 保存的解除函数是唯一会解除它的东西。
-    onJobsChanged(listener) { changed = listener; return () => { detached = true } }
+    list() { listCalls += 1; return rows },
+    events: {
+      subscribe(ownerFilter, listener) {
+        filter = ownerFilter
+        changed = listener
+        return () => { detached = true }
+      }
+    }
   }
   const agents = { list() { return [] } }
   const ctx = {
@@ -107,11 +121,47 @@ test('job ledger mirror refreshes from onJobsChanged and ignores stale rows afte
   }
   const ledger = createJobLedger(ctx)
   assert.deepEqual(ledger.list().map(row => row.id), ['bash-1'])
+  assert.equal(ledger.list()[0].attached, true)
+  assert.deepEqual(filter, { owners: 'all' })
   assert.equal(ledger.availability(), 'live-sessions')
 
-  rows = [{ id: 'bash-2', kind: 'bash', label: 'second', status: 'done' }]
-  changed()
+  // 前台等待超时后任务由 attached 转为后台：下一次读取必须看到 detached 后的
+  // 投影，而不是保留缓存里的前台标记。
+  rows = [{ id: 'bash-1', kind: 'bash', label: 'first', status: 'running' }]
+  changed({ type: 'detached', job: rows[0] })
+  assert.equal(ledger.list()[0].attached, false)
+
+  // 批量会话停止会连续产生 stopping / settled / removed；账本按每次生命周期
+  // 提交刷新，不留下过期的运行状态。
+  rows = [
+    { id: 'bash-1', kind: 'bash', label: 'first', status: 'stopping' },
+    { id: 'bash-2', kind: 'bash', label: 'second', status: 'running' }
+  ]
+  changed({ type: 'stopping', job: rows[0] })
+  assert.deepEqual(ledger.list().map(row => row.status), ['stopping', 'running'])
+
+  rows = [
+    { id: 'bash-1', kind: 'bash', label: 'first', status: 'killed', attached: true },
+    { id: 'bash-2', kind: 'bash', label: 'second', status: 'running' }
+  ]
+  changed({ type: 'settled', job: rows[0], cause: 'kill', awaited: false })
+  assert.deepEqual(ledger.list().map(row => row.status), ['killed', 'running'])
+
+  rows = [{ id: 'bash-2', kind: 'bash', label: 'second', status: 'running' }]
+  changed({ type: 'removed', job: { id: 'bash-1' } })
   assert.deepEqual(ledger.list().map(row => row.id), ['bash-2'])
+
+  // 输出与进度更新都不改变账本行，不触发整份账本重读。
+  const callsBeforeProgress = listCalls
+  changed({ type: 'progress', job: { ...rows[0], progress: '2/3' } })
+  assert.equal(listCalls, callsBeforeProgress)
+  const callsBeforeOutput = listCalls
+  changed({ type: 'output', id: 'bash-2', total: 42 })
+  assert.equal(listCalls, callsBeforeOutput)
+
+  rows = []
+  changed({ type: 'removed', job: { id: 'bash-2' } })
+  assert.deepEqual(ledger.list(), [])
 
   disposed()
   assert.equal(detached, true, 'disposal must release the change subscription too')

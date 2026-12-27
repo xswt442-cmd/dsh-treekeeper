@@ -6,7 +6,7 @@
 [![DSH](https://img.shields.io/static/v1?label=DSH&message=plugin&color=4D6BFE)](https://github.com/deepseek-ai/deepseek-harness)
 [![npm](https://img.shields.io/npm/v/dsh-treekeeper?label=npm&color=4d6bfe)](https://www.npmjs.com/package/dsh-treekeeper)
 [![release](https://img.shields.io/github/v/release/xswt442-cmd/dsh-treekeeper?label=release&color=16a3a3)](https://github.com/xswt442-cmd/dsh-treekeeper/releases)
-[![DSH](https://img.shields.io/static/v1?label=DSH&message=%3E%3D0.3.0-rc.1&color=4D6BFE)](https://github.com/deepseek-ai/deepseek-harness)
+[![DSH](https://img.shields.io/static/v1?label=DSH&message=%3E%3D0.4.0-rc.1&color=4D6BFE)](https://github.com/deepseek-ai/deepseek-harness)
 [![node](https://img.shields.io/static/v1?label=node&message=%3E%3D20&color=339933&logo=node.js&logoColor=white)](https://nodejs.org)
 [![downloads](https://img.shields.io/npm/d18m/dsh-treekeeper?label=downloads&logo=npm&color=cb3837)](https://www.npmjs.com/package/dsh-treekeeper)
 [![license](https://img.shields.io/badge/license-MIT-22c55e.svg)](./LICENSE)
@@ -17,6 +17,9 @@
 
 - 采样当前 DSH 宿主的进程树，启动器的其他子进程不归入该树。
 - 把每个进程归属到创建它的任务，并检测重复命令、孤儿进程与长时间运行的插件子进程。
+- 账本保留宿主的 `attached` 标记，区分仍由调用等待的前台任务与后台任务；前台转后台时跟随 `detached` 事件更新。
+- 任务生命周期事件驱动账本快照刷新，批量会话停止后及时反映 stopping、结算与移除状态。
+- 完全由活跃前台任务拥有的进程不升级为泄漏发现；任务脱离或结束后恢复普通进程规则。
 - 对照任务账本与根 session 的 subagent 子代理树，其他 session 的子代理树不读取。
 - 以终端会话报告的 PID 作为精确归因锚点，终端里跑着的进程归到 `pty` 根下并标为不可终止。
 - 跨会话普查：列出全部 session 的存活子代理，并按顶层根显示 `capacityOf` 的占用、上限与剩余容量。
@@ -63,7 +66,7 @@ Subagent 分区有三种状态：
 | 缓存内容 | 归属依据 |
 | --- | --- |
 | 子代理数、运行中数、读取异常数 | 响应的 `subagentRoot` 与其子代理行 |
-| 运行中 job 数 | 账本行的 `ownerSession` |
+| 运行中 job 数（前台 / 后台） | 账本行的 `ownerSession` 与 `attached` |
 | finding 数 | 账本关联填入的 `ownership.session` |
 
 宿主进程清单、未归属进程与无主 job 无法归属到 session，不进入缓存。
@@ -131,7 +134,7 @@ Subagent 分区有三种状态：
 | 平台 | 仅支持 Windows |
 | 非 Windows | 报告 `unsupported_platform` |
 | 采样降级 | CIM 不可用时降级为只读采样，归属与终止禁用 |
-| 浏览器凭据 | DSH 0.3+ 复用 Connection 的签名 cookie 与准入结果 |
+| 浏览器凭据 | DSH 0.4+ 复用 Connection 的签名 cookie 与准入结果，并注入 `connection:authentication` |
 | 准入：宿主有 Connection | 由 Connection 的 `admit`、Host/Origin 校验与签名 cookie 决定 |
 | 准入：宿主无 Connection | 由本插件守卫按 TCP 对端地址、Fetch Metadata、Origin 与 loopback Host 判定 |
 | 写操作 | 仅接受 POST |

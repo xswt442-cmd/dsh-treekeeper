@@ -6,7 +6,7 @@
 [![DSH](https://img.shields.io/static/v1?label=DSH&message=plugin&color=4D6BFE)](https://github.com/deepseek-ai/deepseek-harness)
 [![npm](https://img.shields.io/npm/v/dsh-treekeeper?label=npm&color=4d6bfe)](https://www.npmjs.com/package/dsh-treekeeper)
 [![release](https://img.shields.io/github/v/release/xswt442-cmd/dsh-treekeeper?label=release&color=16a3a3)](https://github.com/xswt442-cmd/dsh-treekeeper/releases)
-[![DSH](https://img.shields.io/static/v1?label=DSH&message=%3E%3D0.3.0-rc.1&color=4D6BFE)](https://github.com/deepseek-ai/deepseek-harness)
+[![DSH](https://img.shields.io/static/v1?label=DSH&message=%3E%3D0.4.0-rc.1&color=4D6BFE)](https://github.com/deepseek-ai/deepseek-harness)
 [![node](https://img.shields.io/static/v1?label=node&message=%3E%3D20&color=339933&logo=node.js&logoColor=white)](https://nodejs.org)
 [![downloads](https://img.shields.io/npm/d18m/dsh-treekeeper?label=downloads&logo=npm&color=cb3837)](https://www.npmjs.com/package/dsh-treekeeper)
 [![license](https://img.shields.io/badge/license-MIT-22c55e.svg)](./LICENSE)
@@ -17,6 +17,9 @@ A Windows-focused DSH process-tree reconciliation and governance plugin. It puts
 
 - Sample the current DSH host process tree; other children of the launcher are never attributed to it.
 - Attribute each process to the job that created it, and detect duplicate command lines, orphaned processes and long-running plugin children.
+- Preserve the host's `attached` marker to separate foreground jobs still awaited by their caller from background jobs, and follow the `detached` event when a foreground job moves to the background roster.
+- Refresh the ledger snapshot from lifecycle events, so a batch session stop updates stopping, settled and removed jobs without waiting for a restart.
+- Withhold a finding fully owned by an active foreground job; normal process rules resume after detach or settlement.
 - Reconcile the job ledger with the root session's subagent descendant tree; the descendant tree of any other session is never read.
 - A terminal session's reported pid is used as an exact attribution anchor, so processes started inside a terminal land under a `pty` root and are marked non-terminable.
 - A cross-session census listing the live subagents of every session and reporting `capacityOf` per top-level root: occupied, limit, and remaining capacity.
@@ -63,7 +66,7 @@ Once the panel has loaded a snapshot, the facts attributable to a specific sessi
 | Cached fact | Attribution source |
 | --- | --- |
 | Descendant count, running count, read-issue count | The response's `subagentRoot` and its descendant rows |
-| Running job count | The ledger row's `ownerSession` |
+| Running job count (foreground / background) | The ledger row's `ownerSession` and `attached` |
 | Finding count | The `ownership.session` filled by the ledger join |
 
 The host process list, unattributed processes, and jobs without an owner session cannot be attributed to a session and are not cached.
@@ -131,7 +134,7 @@ Capacity is shown per top-level root; pools are independent per root.
 | Platform | Windows only |
 | Non-Windows | Reports `unsupported_platform` |
 | Sampling degradation | If CIM is unavailable, sampling degrades to read-only and attribution and termination are disabled |
-| Browser credential | On DSH 0.3+, the browser API reuses the Connection signed cookie and admission result |
+| Browser credential | On DSH 0.4+, the browser API reuses the Connection signed cookie and admission result and injects `connection:authentication` |
 | Admission when the host has a Connection | Decided by the Connection's `admit`, Host/Origin fence, and signed cookie |
 | Admission when the host has no Connection | Decided by this plugin's guard: TCP peer address, Fetch Metadata, Origin, and loopback Host |
 | Mutating actions | POST-only |

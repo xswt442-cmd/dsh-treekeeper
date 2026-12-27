@@ -30,3 +30,14 @@ test('both CHANGELOGs contain the version being shipped', () => {
     )
   }
 })
+
+test('the DSH floor agrees across manifest, peer range, README badges and CI', () => {
+  const pkg = JSON.parse(read('../package.json'))
+  assert.equal(pkg.engines.dsh, '>=0.4.0-rc.1')
+  assert.equal(pkg.peerDependencies['@deepseek-ai/dsh'], '>=0.4.0-rc.1')
+  for (const file of ['../README.md', '../README.en.md']) {
+    assert.match(read(file), /message=%3E%3D0\.4\.0-rc\.1/)
+  }
+  const workflow = read('../.github/workflows/compat.yml')
+  assert.match(workflow, /dsh-spec: \['@0\.4\.0-rc\.1'\]/)
+})

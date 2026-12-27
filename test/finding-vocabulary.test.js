@@ -5,7 +5,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   findDuplicates, findOrphans, findLongLived, collectFindings,
-  applyLedgerOwnership, findingConfidence, findingOwnership, findingProvenance
+  applyLedgerOwnership, suppressForegroundFindings, findingConfidence, findingOwnership, findingProvenance
 } from '../lib/leak.js'
 import { attribute } from '../lib/attribute.js'
 import {
@@ -162,6 +162,27 @@ test('the ledger join adds the session and job links to ownership', () => {
     rootLabel: 'harness', depth: 1, session: null, job: null
   })
   assert.equal(applyLedgerOwnership(findings, null), findings)
+})
+
+test('findings wholly owned by an attached foreground job stay out of the visible list', () => {
+  const attached = { pids: [2] }
+  const mixed = { pids: [2, 3] }
+  const detached = { pids: [4] }
+  const noProcess = { pids: [] }
+  const findings = [attached, mixed, detached, noProcess]
+  const rows = [
+    { source: 'job', id: 'bash-fg', pids: [2], attached: true },
+    { source: 'job', id: 'bash-bg', pids: [3], attached: false },
+    { source: 'job', id: 'bash-detached', pids: [4], attached: false }
+  ]
+
+  // 前台任务仍由调用等待时，只被它完全拥有的进程不是泄漏。混合归属的发现
+  // 保留，因为其中的 pid 3 仍不是前台任务的一部分；无 pid 的子代理发现也保留。
+  assert.deepEqual(suppressForegroundFindings(findings, rows), [mixed, detached, noProcess])
+
+  // 同一个任务脱离前台后恢复普通规则。
+  rows[0].attached = false
+  assert.deepEqual(suppressForegroundFindings(findings, rows), findings)
 })
 
 test('the previous-host rule stays inside the declared domains', () => {

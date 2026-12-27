@@ -16,12 +16,14 @@ test('reconciliation labels command-line joins as indicative evidence', () => {
 
   assert.deepEqual(result.rows[0], {
     source: 'job', id: 'bash-1', label: 'node worker.js', ownerSession: 'session-1',
-    status: 'running', startedAt: 50, pids: [10],
+    status: 'running', attached: false, startedAt: 50, pids: [10],
     // 没有精确 pid 就仍是指示性的：label 匹配是文本近似，不是身份。
     indicative: true, via: 'job-label'
   })
   assert.equal(result.rows.length, 1, 'unattributed processes stay in the separate investigation bucket')
   assert.equal(result.summary.jobsMatched, 1)
+  assert.equal(result.summary.foreground, 0)
+  assert.equal(result.summary.background, 1)
   assert.equal(result.summary.jobsExact, 0)
   assert.equal(result.summary.osOnly, 0)
   // 两个范围，两个数字：一个陌生进程与 DSH 相关，两个不相关。
@@ -38,7 +40,7 @@ test('a job backed by a reported pty pid joins exactly instead of indicatively',
 
   assert.deepEqual(result.rows[0], {
     source: 'job', id: 'pty-send-1', label: 'node worker.js', ownerSession: 'session-1',
-    status: 'running', startedAt: 50, pids: [10],
+    status: 'running', attached: false, startedAt: 50, pids: [10],
     indicative: false, via: 'pty-pid', ptyPid: 10
   })
   assert.equal(result.summary.jobsExact, 1)
@@ -55,6 +57,21 @@ test('a host without terminal sessions joins every job row by label', () => {
   assert.equal(result.rows[0].indicative, true)
   assert.ok(!('ptyPid' in result.rows[0]))
   assert.equal(result.summary.jobsExact, 0)
+})
+
+test('reconciliation separates attached foreground jobs from background jobs', () => {
+  const result = reconcile([
+    { id: 'bash-foreground', label: 'node worker.js', status: 'running', ownerSession: 'session-1', attached: true },
+    { id: 'bash-background', label: 'node queue.js', status: 'running', ownerSession: 'session-2' }
+  ], procs, new Map([[10, { rootLabel: 'harness', depth: 1 }]]))
+
+  assert.deepEqual(result.rows.map((row) => [row.id, row.attached]), [
+    ['bash-foreground', true],
+    ['bash-background', false]
+  ])
+  assert.equal(result.summary.jobs, 2)
+  assert.equal(result.summary.foreground, 1)
+  assert.equal(result.summary.background, 1)
 })
 
 test('pty-attributed rows are counted apart from the harness subtree', () => {

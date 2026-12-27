@@ -3,6 +3,23 @@
 Release notes are generated from the matching version section; newest first.
 For Chinese, see [CHANGELOG.md](CHANGELOG.md).
 
+## 0.7.0 - 2026-12-27
+
+### Changed
+
+- Minimum DSH support rises to `0.4.0-rc.1`, and the compatibility matrix validates that version only.
+- The Web host injection key moves to `connection:authentication`; connection admission still uses `connection.admit`.
+- The job ledger preserves `attached` ownership, the panel separates foreground from background jobs, and the snapshot refreshes after stopping, `detached`, settlement and removal events.
+- Processes fully owned by an active foreground job are no longer promoted as leak findings; normal process rules resume after detach or settlement.
+
+### Fixed
+
+- After a batch session stop, ledger and reconciliation reads reflect stopped jobs, and the census drops disposed subagents.
+
+### Maintenance
+
+- The `dsh-mini-utility-dock` dependency is updated to `0.9.0`, and all four embedded fragments are re-synced.
+
 ## 0.6.0 - 2026-12-27
 
 ### Changed

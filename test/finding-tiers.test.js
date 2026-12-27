@@ -317,6 +317,32 @@ test('the summary names the unattributed scope and its machine-wide total', () =
   assert.match(textOf(head[0]), /jobs 1 · matched 1 · os-only 0 · DSH-related unattributed 3 \/ machine-wide unattributed 386/)
 })
 
+test('job rows separate attached foreground work from background jobs', () => {
+  const data = fixtureData()
+  data.reconcile = {
+    summary: { jobs: 2, foreground: 1, background: 1, jobsMatched: 2, osOnly: 0, unattributed: 0 },
+    rows: [
+      {
+        source: 'job', id: 'bash-fg', label: 'foreground worker', ownerSession: 'session-a',
+        status: 'running', attached: true, pids: [2], indicative: true, via: 'job-label'
+      },
+      {
+        source: 'job', id: 'bash-bg', label: 'background worker', ownerSession: 'session-b',
+        status: 'running', attached: false, pids: [3], indicative: true, via: 'job-label'
+      }
+    ]
+  }
+  const { surface } = boot(data)
+  const panel = panelOf(surface, data)
+  const head = allNodes(panel, (node) => node.props?.className === 'tk-sechead')
+  assert.match(textOf(head[0]), /jobs 2 \(foreground 1 · background 1\)/)
+
+  const jobs = allNodes(panel, (node) => node.type === 'details' && textOf(node).includes('Job ledger'))[0]
+  assert.ok(jobs, 'the job ledger disclosure exists')
+  assert.match(textOf(jobs), /foregroundrunningforeground worker/)
+  assert.match(textOf(jobs), /backgroundrunningbackground worker/)
+})
+
 // 未归属列表被截断到二十行，因此披露区必须说明徽标统计的是什么、排序是什么含义。
 test('the unattributed disclosure states the scope of its badge', () => {
   const data = fixtureData()

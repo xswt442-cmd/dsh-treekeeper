@@ -287,6 +287,33 @@ test('lineage captures the services through inject and drops them on disposal', 
   assert.deepEqual(lineage.interrupt('root-1', 'child-a'), { ok: false, code: 'lineage_unavailable' })
 })
 
+test('census and capacity follow agents disposed by a batch session stop', () => {
+  let live = [ROOT, CHILD_A, CHILD_B]
+  const lineage = createAgentLineage({
+    agents: {
+      list: () => live,
+      get: (id) => live.find((agent) => agent.id === id)
+    },
+    subagents: {
+      capacityOf: () => ({
+        running: live.filter((agent) => agent.session?.header?.origin === 'subagent').length,
+        limit: 4
+      })
+    }
+  })
+
+  assert.deepEqual(lineage.census().childrenOf.get('root-1').map((row) => row.id), ['child-a', 'child-b'])
+  assert.deepEqual(lineage.capacity('root-1'), { running: 2, limit: 4, remaining: 2 })
+
+  live = [ROOT]
+  assert.equal(lineage.census().childrenOf.has('root-1'), false, 'disposed children leave the live census')
+  assert.deepEqual(lineage.capacity('root-1'), { running: 0, limit: 4, remaining: 4 })
+
+  live = []
+  assert.deepEqual(lineage.census().rows, [])
+  assert.equal(lineage.capacity('root-1'), null)
+})
+
 test('the interrupt path never references drainDescendants', () => {
   for (const file of ['../lib/lineage.js', '../lib/interrupt.js']) {
     const source = fs.readFileSync(new URL(file, import.meta.url), 'utf8')
